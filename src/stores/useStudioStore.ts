@@ -90,6 +90,8 @@ interface StudioState {
   openDesignerTab: (schema?: string) => void;
   openBackupTab: () => void;
   openAdminTab: () => void;
+  openCompareTab: () => void;
+  openErdTab: (connectionId?: string, schema?: string) => void;
   selectTab: (id: string) => void;
   closeTab: (id: string) => void;
   closeOtherTabs: (id: string) => void;
@@ -522,6 +524,51 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       kind: "admin",
       content: "",
       connectionId: get().activeConnectionId,
+      dirty: false,
+    };
+    set((state) => ({
+      tabs: [...state.tabs, newTab],
+      activeTabId: id,
+    }));
+  },
+
+  openCompareTab: () => {
+    const existing = get().tabs.find((t) => t.kind === "compare");
+    if (existing) {
+      set({ activeTabId: existing.id });
+      return;
+    }
+    const id = "compare-deploy";
+    const newTab: WorkspaceTab = {
+      id,
+      title: "Compare & Deploy",
+      kind: "compare",
+      content: "",
+      connectionId: get().activeConnectionId,
+      dirty: false,
+    };
+    set((state) => ({
+      tabs: [...state.tabs, newTab],
+      activeTabId: id,
+    }));
+  },
+
+  openErdTab: (connectionId, schema) => {
+    const targetConnId = connectionId ?? get().activeConnectionId;
+    const targetSchema = schema ?? "public";
+    const id = `erd-${targetConnId ?? "none"}-${targetSchema}`;
+    const existing = get().tabs.find((t) => t.id === id);
+    if (existing) {
+      set({ activeTabId: existing.id });
+      return;
+    }
+    const newTab: WorkspaceTab = {
+      id,
+      title: `ERD: ${targetSchema}`,
+      kind: "erd",
+      content: "",
+      connectionId: targetConnId,
+      schema: targetSchema,
       dirty: false,
     };
     set((state) => ({

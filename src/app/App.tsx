@@ -16,9 +16,16 @@ export function App() {
     settings,
     layout,
     updateLayout,
+    openNewConnectionDialog,
     openSqlTab,
+    openDesignerTab,
+    openBackupTab,
+    openAdminTab,
+    openCompareTab,
+    openErdTab,
     toggleSidebar,
     toggleBottomPanel,
+    toggleRightPanel,
     setSettingsOpen,
     setCommandPaletteOpen,
   } = useStudioStore();
@@ -56,7 +63,51 @@ export function App() {
       }
 
       const key = e.key.toLowerCase();
-      if (key === "k") {
+      if (e.shiftKey) {
+        if (key === "c") {
+          e.preventDefault();
+          openNewConnectionDialog();
+          return;
+        }
+        if (key === "t") {
+          e.preventDefault();
+          openDesignerTab();
+          return;
+        }
+        if (key === "b") {
+          e.preventDefault();
+          openBackupTab();
+          return;
+        }
+        if (key === "m") {
+          e.preventDefault();
+          openAdminTab();
+          return;
+        }
+        if (key === "d") {
+          e.preventDefault();
+          openCompareTab();
+          return;
+        }
+        if (key === "e") {
+          e.preventDefault();
+          openErdTab();
+          return;
+        }
+        if (key === "i") {
+          e.preventDefault();
+          void toggleRightPanel();
+          return;
+        }
+      }
+
+      if (key === "f") {
+        e.preventDefault();
+        if (!layout.sidebarVisible) {
+          void toggleSidebar();
+        }
+        window.dispatchEvent(new CustomEvent("uds:focus-explorer-search"));
+      } else if (key === "k") {
         e.preventDefault();
         setCommandPaletteOpen(true);
       } else if (key === "b") {
@@ -77,10 +128,18 @@ export function App() {
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [
+    layout.sidebarVisible,
+    openAdminTab,
+    openBackupTab,
+    openCompareTab,
+    openDesignerTab,
+    openErdTab,
+    openNewConnectionDialog,
     openSqlTab,
     setCommandPaletteOpen,
     setSettingsOpen,
     toggleBottomPanel,
+    toggleRightPanel,
     toggleSidebar,
   ]);
 

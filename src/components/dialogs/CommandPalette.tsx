@@ -6,9 +6,16 @@ export function CommandPalette() {
   const {
     commandPaletteOpen,
     setCommandPaletteOpen,
+    openNewConnectionDialog,
     openSqlTab,
+    openDesignerTab,
+    openErdTab,
+    openBackupTab,
+    openAdminTab,
+    openCompareTab,
     toggleSidebar,
     toggleBottomPanel,
+    toggleRightPanel,
     setSettingsOpen,
     setTheme,
   } = useStudioStore();
@@ -28,10 +35,52 @@ export function CommandPalette() {
 
   const actions = [
     {
+      id: "new-conn",
+      label: "New Database Connection",
+      shortcut: "⇧⌘C",
+      run: () => openNewConnectionDialog(),
+    },
+    {
       id: "new-sql",
       label: "New SQL Editor Tab",
       shortcut: "⌘N",
       run: () => openSqlTab(),
+    },
+    {
+      id: "search-tables",
+      label: "Search Tables & Objects in Explorer",
+      shortcut: "⌘F",
+      run: () => window.dispatchEvent(new CustomEvent("uds:focus-explorer-search")),
+    },
+    {
+      id: "open-designer",
+      label: "Open Visual Table Designer",
+      shortcut: "⇧⌘T",
+      run: () => openDesignerTab(),
+    },
+    {
+      id: "open-erd",
+      label: "Open Schema ERD Diagram",
+      shortcut: "⇧⌘E",
+      run: () => openErdTab(),
+    },
+    {
+      id: "open-backup",
+      label: "Open PostgreSQL Backup & Restore",
+      shortcut: "⇧⌘B",
+      run: () => openBackupTab(),
+    },
+    {
+      id: "open-monitor",
+      label: "Open PostgreSQL Server Monitor",
+      shortcut: "⇧⌘M",
+      run: () => openAdminTab(),
+    },
+    {
+      id: "open-compare",
+      label: "Open Database Compare & Deployment Studio",
+      shortcut: "⇧⌘D",
+      run: () => openCompareTab(),
     },
     {
       id: "toggle-sidebar",
@@ -44,6 +93,12 @@ export function CommandPalette() {
       label: "Toggle Output / Results Panel",
       shortcut: "⌘J",
       run: () => void toggleBottomPanel(),
+    },
+    {
+      id: "toggle-right",
+      label: "Toggle Inspector Panel",
+      shortcut: "⇧⌘I",
+      run: () => void toggleRightPanel(),
     },
     {
       id: "theme-dark",

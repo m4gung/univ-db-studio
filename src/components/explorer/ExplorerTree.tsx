@@ -38,6 +38,7 @@ export function ExplorerTree({ connectionId, searchQuery }: ExplorerTreeProps) {
   const {
     openTableTab,
     openSchemaTab,
+    openErdTab,
     openSqlTab,
     selectExplorerObject,
     connectionStatuses,
@@ -328,19 +329,29 @@ export function ExplorerTree({ connectionId, searchQuery }: ExplorerTreeProps) {
 
             return (
               <li key={schema.name}>
-                <button
-                  type="button"
-                  onClick={() => void toggleSchema(schema.name)}
-                  className="flex w-full items-center gap-1.5 rounded px-1.5 py-1 text-left text-xs hover:bg-accent"
-                >
-                  {isOpen ? (
-                    <ChevronDown className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
-                  ) : (
-                    <ChevronRight className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
-                  )}
-                  <Folder className="h-3.5 w-3.5 shrink-0 text-primary" />
-                  <span className="truncate font-medium">{schema.name}</span>
-                </button>
+                <div className="group/schema flex items-center gap-1 rounded hover:bg-accent">
+                  <button
+                    type="button"
+                    onClick={() => void toggleSchema(schema.name)}
+                    className="flex min-w-0 flex-1 items-center gap-1.5 px-1.5 py-1 text-left text-xs"
+                  >
+                    {isOpen ? (
+                      <ChevronDown className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+                    ) : (
+                      <ChevronRight className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+                    )}
+                    <Folder className="h-3.5 w-3.5 shrink-0 text-primary" />
+                    <span className="truncate font-medium">{schema.name}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => openErdTab(connectionId, schema.name)}
+                    title={`Open ERD Diagram for ${schema.name}`}
+                    className="mr-1 hidden rounded border px-1 py-0.5 text-[10px] text-muted-foreground hover:bg-background hover:text-foreground group-hover/schema:inline-block"
+                  >
+                    ERD
+                  </button>
+                </div>
 
                 {isOpen && (
                   <div className="ml-3 space-y-0.5 border-l border-border/60 pl-2">

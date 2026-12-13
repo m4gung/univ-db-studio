@@ -6,17 +6,27 @@ import type {
   BackupRequest,
   BrowseTableParams,
   CommitChangesResult,
+  CompareEndpoint,
+  CompareProfile,
   ConnectionProfile,
   ConnectionRuntimeStatus,
   ConnectionTestResult,
+  DataCompareRequest,
+  DataComparisonResult,
+  DataSyncMode,
   DatabaseInfo,
+  DeploymentOperation,
+  DeploymentPlan,
+  DeploymentReport,
   EngineCapabilities,
   ExportOptions,
   ExportResult,
   ExtensionInfo,
   ImportPreview,
   ImportResult,
+  MigrationHistoryRecord,
   PgToolInfo,
+  PreDeploymentValidationResult,
   QueryColumn,
   QueryExecutionResult,
   QueryHistoryEntry,
@@ -24,11 +34,16 @@ import type {
   RestoreRequest,
   RoutineInfo,
   SaveConnectionRequest,
+  SavedDeploymentPlanRecord,
   SavedSqlScript,
+  SchemaComparisonResult,
+  SchemaDiffItem,
+  SchemaErdGraph,
   SchemaInfo,
   SequenceInfo,
   SshTunnelStatus,
   TableBrowseResult,
+  TableDataDiffResult,
   TableDesignSpec,
   TableDetails,
   TableRowChange,
@@ -574,5 +589,185 @@ export const studioApi = {
       "univ-db-studio:scripts",
       JSON.stringify(all.filter((s) => s.id !== id)),
     );
+  },
+
+  async compareSchemas(
+    sourceConnectionId: string,
+    sourceSchema: string,
+    targetConnectionId: string,
+    targetSchema: string,
+  ): Promise<[CompareEndpoint, CompareEndpoint, SchemaComparisonResult]> {
+    if (isTauriRuntime()) {
+      return invokeTauri<[CompareEndpoint, CompareEndpoint, SchemaComparisonResult]>(
+        "compare_schemas_cmd",
+        {
+          sourceConnectionId,
+          sourceSchema,
+          targetConnectionId,
+          targetSchema,
+        },
+      );
+    }
+    throw new Error("Database Compare requires desktop Tauri runtime.");
+  },
+
+  async compareData(request: DataCompareRequest): Promise<DataComparisonResult> {
+    if (isTauriRuntime()) {
+      return invokeTauri<DataComparisonResult>("compare_data_cmd", { request });
+    }
+    throw new Error("Data Compare requires desktop Tauri runtime.");
+  },
+
+  async cancelDataCompare(jobId: string): Promise<boolean> {
+    if (isTauriRuntime()) {
+      return invokeTauri<boolean>("cancel_data_compare_cmd", { jobId });
+    }
+    return false;
+  },
+
+  async generateDataSyncSql(
+    targetSchema: string,
+    tableResult: TableDataDiffResult,
+    mode: DataSyncMode,
+    selectedDiffIds: string[],
+    allowDelete: boolean,
+  ): Promise<string[]> {
+    if (isTauriRuntime()) {
+      return invokeTauri<string[]>("generate_data_sync_sql_cmd", {
+        targetSchema,
+        tableResult,
+        mode,
+        selectedDiffIds,
+        allowDelete,
+      });
+    }
+    return [];
+  },
+
+  async buildDeploymentPlan(params: {
+    name: string;
+    stage: string;
+    promotedFromPlanId: string | null;
+    sourceConnectionId: string;
+    sourceSchema: string;
+    targetConnectionId: string;
+    targetSchema: string;
+    migrationTrackingSchema: string;
+    targetFingerprintAtPlan: string;
+    selectedSchemaItems: SchemaDiffItem[];
+    dataOperations: DeploymentOperation[];
+  }): Promise<DeploymentPlan> {
+    if (isTauriRuntime()) {
+      return invokeTauri<DeploymentPlan>("build_deployment_plan_cmd", params);
+    }
+    throw new Error("Deployment Plan requires desktop Tauri runtime.");
+  },
+
+  async validateDeploymentPlan(plan: DeploymentPlan): Promise<PreDeploymentValidationResult> {
+    if (isTauriRuntime()) {
+      return invokeTauri<PreDeploymentValidationResult>("validate_deployment_plan_cmd", { plan });
+    }
+    throw new Error("Validation requires desktop Tauri runtime.");
+  },
+
+  async executeDeploymentPlan(params: {
+    plan: DeploymentPlan;
+    confirmedTargetDatabase: string;
+    backupReference: string | null;
+    confirmDestructive: boolean;
+  }): Promise<DeploymentReport> {
+    if (isTauriRuntime()) {
+      return invokeTauri<DeploymentReport>("execute_deployment_plan_cmd", { request: params });
+    }
+    throw new Error("Deployment execution requires desktop Tauri runtime.");
+  },
+
+  async listMigrationHistory(
+    connectionId: string,
+    trackingSchema: string,
+  ): Promise<MigrationHistoryRecord[]> {
+    if (isTauriRuntime()) {
+      return invokeTauri<MigrationHistoryRecord[]>("list_migration_history_cmd", {
+        connectionId,
+        trackingSchema,
+      });
+    }
+    return [];
+  },
+
+  async listCompareProfiles(): Promise<CompareProfile[]> {
+    if (isTauriRuntime()) {
+      return invokeTauri<CompareProfile[]>("list_compare_profiles_cmd");
+    }
+    return [];
+  },
+
+  async saveCompareProfile(profile: CompareProfile): Promise<CompareProfile> {
+    if (isTauriRuntime()) {
+      return invokeTauri<CompareProfile>("save_compare_profile_cmd", { profile });
+    }
+    return profile;
+  },
+
+  async deleteCompareProfile(id: string): Promise<void> {
+    if (isTauriRuntime()) {
+      return invokeTauri<void>("delete_compare_profile_cmd", { id });
+    }
+  },
+
+  async listDeploymentPlans(): Promise<SavedDeploymentPlanRecord[]> {
+    if (isTauriRuntime()) {
+      return invokeTauri<SavedDeploymentPlanRecord[]>("list_deployment_plans_cmd");
+    }
+    return [];
+  },
+
+  async saveDeploymentPlan(record: SavedDeploymentPlanRecord): Promise<SavedDeploymentPlanRecord> {
+    if (isTauriRuntime()) {
+      return invokeTauri<SavedDeploymentPlanRecord>("save_deployment_plan_cmd", { record });
+    }
+    return record;
+  },
+
+  async deleteDeploymentPlan(id: string): Promise<void> {
+    if (isTauriRuntime()) {
+      return invokeTauri<void>("delete_deployment_plan_cmd", { id });
+    }
+  },
+
+  async exportDeploymentReport(
+    outputPath: string,
+    format: "html" | "json" | "sql",
+    report: DeploymentReport,
+  ): Promise<void> {
+    if (isTauriRuntime()) {
+      return invokeTauri<void>("export_deployment_report_cmd", {
+        outputPath,
+        format,
+        report,
+      });
+    }
+  },
+
+  async exportDeploymentPackage(
+    outputDir: string,
+    plan: DeploymentPlan,
+    validation: PreDeploymentValidationResult | null,
+  ): Promise<string[]> {
+    if (isTauriRuntime()) {
+      return invokeTauri<string[]>("export_deployment_package_cmd", {
+        outputDir,
+        plan,
+        validation,
+      });
+    }
+    return [];
+  },
+
+  async getSchemaErd(connectionId: string, schema: string): Promise<SchemaErdGraph> {
+    if (isTauriRuntime()) {
+      return invokeTauri<SchemaErdGraph>("get_schema_erd", { connectionId, schema });
+    }
+    return { schema, tables: [], edges: [] };
   },
 };

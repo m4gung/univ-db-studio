@@ -1,9 +1,11 @@
 import * as React from "react";
-import { FileCode2, Plus, Table2, X } from "lucide-react";
+import { ChevronDown, FileCode2, Plus, Table2, X } from "lucide-react";
 import { Button } from "@/components/common/Button";
 import { ContextMenu, type ContextMenuItem } from "@/components/common/ContextMenu";
 import { AdminMonitorTab } from "@/components/admin/AdminMonitorTab";
 import { BackupRestoreTab } from "@/components/backup/BackupRestoreTab";
+import { CompareDeployTab } from "@/components/compare/CompareDeployTab";
+import { ErdDiagramTab } from "@/components/erd/ErdDiagramTab";
 import { TableDataTab } from "@/components/data-grid/TableDataTab";
 import { TableDesignerTab } from "@/components/designer/TableDesignerTab";
 import { SqlEditorPane } from "@/components/editor/SqlEditorPane";
@@ -34,7 +36,20 @@ export function WorkspaceArea() {
     tabId: string;
   } | null>(null);
   const [renamingTabId, setRenamingTabId] = React.useState<string | null>(null);
+  const [tabListOpen, setTabListOpen] = React.useState(false);
+  const tabListRef = React.useRef<HTMLDivElement>(null);
   const renameInputRef = React.useRef<HTMLInputElement>(null);
+
+  React.useEffect(() => {
+    if (!tabListOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (tabListRef.current && !tabListRef.current.contains(e.target as Node)) {
+        setTabListOpen(false);
+      }
+    };
+    window.addEventListener("mousedown", onDown);
+    return () => window.removeEventListener("mousedown", onDown);
+  }, [tabListOpen]);
   const renameCancelledRef = React.useRef(false);
 
   React.useEffect(() => {
@@ -114,7 +129,15 @@ export function WorkspaceArea() {
     <main className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-background">
       {/* Tab bar */}
       <div className="flex h-9 shrink-0 items-center border-b bg-panel px-1">
-        <div className="flex flex-1 items-center gap-0.5 overflow-x-auto" role="tablist">
+        <div
+          className="flex flex-1 items-center gap-0.5 overflow-x-auto"
+          role="tablist"
+          onWheel={(e) => {
+            if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+              e.currentTarget.scrollLeft += e.deltaY;
+            }
+          }}
+        >
           {tabs.map((tab) => {
             const isActive = tab.id === activeTab?.id;
             return (
@@ -196,10 +219,73 @@ export function WorkspaceArea() {
           className="h-7 w-7 shrink-0"
           onClick={() => openSqlTab()}
           aria-label="New SQL Tab"
-          title="New SQL Tab"
+          title="New SQL Tab (Cmd+N)"
         >
           <Plus className="h-3.5 w-3.5" />
         </Button>
+
+        {tabs.length > 1 && (
+          <div ref={tabListRef} className="relative ml-0.5 shrink-0">
+            <Button
+              variant={tabListOpen ? "secondary" : "ghost"}
+              size="sm"
+              className="h-7 px-1.5 text-[11px]"
+              onClick={() => setTabListOpen((v) => !v)}
+              aria-label="Open Tabs List"
+              title="Switch or close open tabs"
+            >
+              <span>{tabs.length}</span>
+              <ChevronDown className="h-3 w-3" />
+            </Button>
+            {tabListOpen && (
+              <div className="absolute right-0 top-full z-50 mt-1 max-h-72 w-64 overflow-y-auto rounded-md border bg-popover p-1 text-popover-foreground shadow-lg">
+                <div className="flex items-center justify-between border-b px-2 py-1 text-[11px] font-medium text-muted-foreground">
+                  <span>Open Tabs ({tabs.length})</span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setTabListOpen(false);
+                      closeAllTabs();
+                    }}
+                    className="text-destructive hover:underline"
+                  >
+                    Close All
+                  </button>
+                </div>
+                {tabs.map((t) => (
+                  <div
+                    key={t.id}
+                    className={cn(
+                      "flex items-center justify-between gap-1 rounded px-2 py-1 text-xs hover:bg-accent",
+                      t.id === activeTab?.id && "bg-accent font-medium",
+                    )}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => {
+                        selectTab(t.id);
+                        setTabListOpen(false);
+                      }}
+                      className="min-w-0 flex-1 truncate text-left"
+                    >
+                      {t.title}
+                    </button>
+                    {tabs.length > 1 && (
+                      <button
+                        type="button"
+                        onClick={() => closeTab(t.id)}
+                        aria-label={`Close ${t.title}`}
+                        className="rounded p-0.5 text-muted-foreground hover:text-foreground"
+                      >
+                        <X className="h-3 w-3" />
+                      </button>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
       </div>
 
       {/* Tab content */}
@@ -272,6 +358,13 @@ export function WorkspaceArea() {
           <BackupRestoreTab />
         ) : activeTab?.kind === "admin" ? (
           <AdminMonitorTab />
+        ) : activeTab?.kind === "compare" ? (
+          <CompareDeployTab />
+        ) : activeTab?.kind === "erd" ? (
+          <ErdDiagramTab
+            connectionId={activeTab.connectionId}
+            initialSchema={activeTab.schema}
+          />
         ) : activeTab?.kind === "object" && activeTab.connectionId && activeTab.schema ? (
           <SchemaObjectsTab
             connectionId={activeTab.connectionId}

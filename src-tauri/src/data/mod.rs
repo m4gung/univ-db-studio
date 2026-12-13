@@ -12,6 +12,14 @@ use crate::query::{QueryColumn, QueryExecutionResult};
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct TableFilterCondition {
+    pub column: String,
+    pub operator: String,
+    pub value: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct BrowseTableParams {
     pub schema: String,
     pub table: String,
@@ -22,6 +30,9 @@ pub struct BrowseTableParams {
     pub filter_column: Option<String>,
     pub filter_operator: Option<String>,
     pub filter_value: Option<String>,
+    #[serde(default)]
+    pub filters: Vec<TableFilterCondition>,
+    pub filter_logic: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -88,35 +99,136 @@ pub async fn browse_table(
         quote_ident(&params.table)
     );
 
-    let mut where_clause = String::new();
-    let mut filter_bind: Option<String> = None;
+    let mut effective_filters: Vec<TableFilterCondition> = params
+        .filters
+        .iter()
+        .filter(|f| !f.column.is_empty())
+        .cloned()
+        .collect();
 
-    if let Some(col_name) = params.filter_column.as_deref().filter(|s| !s.is_empty()) {
-        validate_column(&details.columns, col_name)?;
-        let q_col = quote_ident(col_name);
-        let op = params.filter_operator.as_deref().unwrap_or("contains");
-        match op {
-            "is_null" => where_clause = format!(" WHERE {q_col} IS NULL"),
-            "is_not_null" => where_clause = format!(" WHERE {q_col} IS NOT NULL"),
+    if effective_filters.is_empty() {
+        if let Some(col_name) = params.filter_column.as_deref().filter(|s| !s.is_empty()) {
+            effective_filters.push(TableFilterCondition {
+                column: col_name.to_string(),
+                operator: params
+                    .filter_operator
+                    .clone()
+                    .unwrap_or_else(|| "contains".to_string()),
+                value: params.filter_value.clone(),
+            });
+        }
+    }
+
+    let mut filter_clauses: Vec<String> = Vec::new();
+    let mut filter_binds: Vec<String> = Vec::new();
+
+    for cond in &effective_filters {
+        let col_info = validate_column(&details.columns, &cond.column)?;
+        let q_col = quote_ident(&cond.column);
+        let raw_val = cond.value.clone().unwrap_or_default();
+        let is_numeric_col = matches!(
+            col_info.data_type.to_lowercase().as_str(),
+            "smallint"
+                | "integer"
+                | "bigint"
+                | "decimal"
+                | "numeric"
+                | "real"
+                | "double precision"
+                | "int2"
+                | "int4"
+                | "int8"
+                | "float4"
+                | "float8"
+        );
+
+        match cond.operator.as_str() {
+            "is_null" => filter_clauses.push(format!("{q_col} IS NULL")),
+            "is_not_null" => filter_clauses.push(format!("{q_col} IS NOT NULL")),
             "equals" => {
-                where_clause = format!(" WHERE {q_col}::text = $1");
-                filter_bind = Some(params.filter_value.clone().unwrap_or_default());
+                filter_binds.push(raw_val);
+                let idx = filter_binds.len();
+                filter_clauses.push(format!("{q_col}::text = ${idx}"));
             }
             "not_equals" => {
-                where_clause = format!(" WHERE {q_col}::text <> $1");
-                filter_bind = Some(params.filter_value.clone().unwrap_or_default());
+                filter_binds.push(raw_val);
+                let idx = filter_binds.len();
+                filter_clauses.push(format!("{q_col}::text <> ${idx}"));
+            }
+            "not_contains" => {
+                filter_binds.push(format!("%{raw_val}%"));
+                let idx = filter_binds.len();
+                filter_clauses.push(format!("COALESCE({q_col}::text, '') NOT ILIKE ${idx}"));
+            }
+            "starts_with" => {
+                filter_binds.push(format!("{raw_val}%"));
+                let idx = filter_binds.len();
+                filter_clauses.push(format!("{q_col}::text ILIKE ${idx}"));
+            }
+            "ends_with" => {
+                filter_binds.push(format!("%{raw_val}"));
+                let idx = filter_binds.len();
+                filter_clauses.push(format!("{q_col}::text ILIKE ${idx}"));
+            }
+            "gt" | "gte" | "lt" | "lte" => {
+                let sql_op = match cond.operator.as_str() {
+                    "gt" => ">",
+                    "gte" => ">=",
+                    "lt" => "<",
+                    _ => "<=",
+                };
+                filter_binds.push(raw_val.clone());
+                let idx = filter_binds.len();
+                if is_numeric_col && raw_val.trim().parse::<f64>().is_ok() {
+                    filter_clauses.push(format!("{q_col}::numeric {sql_op} ${idx}::numeric"));
+                } else {
+                    filter_clauses.push(format!("{q_col}::text {sql_op} ${idx}"));
+                }
+            }
+            "in" => {
+                let parts: Vec<String> = raw_val
+                    .split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if parts.is_empty() {
+                    filter_clauses.push("FALSE".to_string());
+                } else {
+                    let mut placeholders = Vec::with_capacity(parts.len());
+                    for part in parts {
+                        filter_binds.push(part);
+                        placeholders.push(format!("${}", filter_binds.len()));
+                    }
+                    filter_clauses.push(format!("{q_col}::text IN ({})", placeholders.join(", ")));
+                }
             }
             _ => {
-                where_clause = format!(" WHERE {q_col}::text ILIKE $1");
-                let val = params.filter_value.clone().unwrap_or_default();
-                filter_bind = Some(format!("%{val}%"));
+                filter_binds.push(format!("%{raw_val}%"));
+                let idx = filter_binds.len();
+                filter_clauses.push(format!("{q_col}::text ILIKE ${idx}"));
             }
         }
     }
 
+    let joiner = if params
+        .filter_logic
+        .as_deref()
+        .is_some_and(|l| l.eq_ignore_ascii_case("or"))
+    {
+        " OR "
+    } else {
+        " AND "
+    };
+
+    let where_clause = if filter_clauses.is_empty() {
+        String::new()
+    } else {
+        format!(" WHERE {}", filter_clauses.join(joiner))
+    };
+
     let count_sql = format!("SELECT COUNT(*)::bigint FROM {qualified_table}{where_clause}");
     let mut count_q = sqlx::query_as::<_, (i64,)>(&count_sql);
-    if let Some(ref b) = filter_bind {
+    for b in &filter_binds {
         count_q = count_q.bind(b);
     }
     let (total_rows,) = count_q
@@ -146,18 +258,15 @@ pub async fn browse_table(
     let page = params.page.max(1);
     let offset = i64::from(page - 1) * i64::from(page_size);
 
-    let (limit_idx, offset_idx) = if filter_bind.is_some() {
-        (2, 3)
-    } else {
-        (1, 2)
-    };
+    let limit_idx = filter_binds.len() + 1;
+    let offset_idx = filter_binds.len() + 2;
     let data_sql = format!(
         "SELECT * FROM {qualified_table}{where_clause}{order_clause} LIMIT ${limit_idx} OFFSET ${offset_idx}"
     );
 
     let started = std::time::Instant::now();
     let mut data_q = sqlx::query(&data_sql);
-    if let Some(ref b) = filter_bind {
+    for b in &filter_binds {
         data_q = data_q.bind(b);
     }
     data_q = data_q.bind(i64::from(page_size)).bind(offset);

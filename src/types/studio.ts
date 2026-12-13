@@ -59,7 +59,7 @@ export interface WorkspaceLayoutState {
 }
 
 export type WorkspaceTabKind =
-  "welcome" | "sql" | "table" | "designer" | "backup" | "admin" | "object";
+  "welcome" | "sql" | "table" | "designer" | "backup" | "admin" | "object" | "compare" | "erd";
 
 export interface WorkspaceTab {
   id: string;
@@ -282,6 +282,12 @@ export interface QueryHistoryEntry {
   executedAt: string;
 }
 
+export interface TableFilterCondition {
+  column: string;
+  operator: string;
+  value?: string | null;
+}
+
 export interface BrowseTableParams {
   schema: string;
   table: string;
@@ -292,6 +298,8 @@ export interface BrowseTableParams {
   filterColumn?: string | null;
   filterOperator?: string | null;
   filterValue?: string | null;
+  filters?: TableFilterCondition[];
+  filterLogic?: "and" | "or";
 }
 
 export interface TableBrowseResult {
@@ -483,4 +491,312 @@ export interface SavedSqlScript {
   title: string;
   sqlText: string;
   updatedAt: string;
+}
+
+export type EnvironmentTier = "development" | "staging" | "production" | "custom";
+
+export interface CompareEndpoint {
+  connectionId: string;
+  connectionName: string;
+  database: string;
+  schema: string;
+  environment: EnvironmentTier;
+  serverVersion: string | null;
+  host: string;
+  port: number;
+  readOnly: boolean;
+}
+
+export interface CompareProfile {
+  id: string;
+  name: string;
+  pipelineMode: string;
+  sourceConnectionId: string;
+  sourceDatabase: string;
+  sourceSchema: string;
+  targetConnectionId: string;
+  targetDatabase: string;
+  targetSchema: string;
+  stagingConnectionId: string | null;
+  stagingDatabase: string | null;
+  stagingSchema: string | null;
+  migrationTrackingSchema: string;
+  updatedAt: string;
+}
+
+export type DiffStatus =
+  | "new"
+  | "modified"
+  | "missing_in_source"
+  | "missing_in_target"
+  | "identical"
+  | "conflict"
+  | "unsupported";
+
+export type RiskLevel = "safe" | "caution" | "destructive";
+
+export interface ColumnDiffDetail {
+  columnName: string;
+  status: DiffStatus;
+  sourceSummary: string | null;
+  targetSummary: string | null;
+  changes: string[];
+}
+
+export interface SchemaDiffItem {
+  id: string;
+  objectType: string;
+  objectName: string;
+  parentName: string | null;
+  status: DiffStatus;
+  riskLevel: RiskLevel;
+  isDestructive: boolean;
+  selectedByDefault: boolean;
+  cannotRunInTx: boolean;
+  reversible: boolean;
+  sourceSql: string;
+  targetSql: string;
+  migrationSql: string[];
+  rollbackSql: string[];
+  rollbackNote: string | null;
+  warnings: string[];
+  expandContractHint: string | null;
+  dependsOn: string[];
+  columnDiffs: ColumnDiffDetail[];
+}
+
+export interface SchemaComparisonSummary {
+  totalItems: number;
+  newCount: number;
+  modifiedCount: number;
+  missingInSourceCount: number;
+  identicalCount: number;
+  conflictCount: number;
+  unsupportedCount: number;
+  destructiveCount: number;
+  circularDependencies: string[];
+}
+
+export interface SchemaComparisonResult {
+  sourceSchema: string;
+  targetSchema: string;
+  sourceFingerprint: string;
+  targetFingerprint: string;
+  comparedAt: string;
+  items: SchemaDiffItem[];
+  summary: SchemaComparisonSummary;
+}
+
+export type DataSyncMode =
+  | "insert_missing"
+  | "update_changed"
+  | "insert_and_update"
+  | "full_sync"
+  | "selected_only";
+
+export interface TableCompareSpec {
+  tableName: string;
+  keyColumns: string[];
+  compareColumns: string[];
+}
+
+export interface DataCompareRequest {
+  jobId?: string;
+  sourceConnectionId: string;
+  targetConnectionId: string;
+  sourceSchema: string;
+  targetSchema: string;
+  tables: TableCompareSpec[];
+  batchSize?: number;
+  maxRowsPerTable?: number;
+  sampleOnly?: boolean;
+}
+
+export interface CellDiff {
+  column: string;
+  sourceValue: unknown;
+  targetValue: unknown;
+}
+
+export interface RowDiffItem {
+  id: string;
+  kind: "source_only" | "modified" | "target_only";
+  keyValues: Record<string, unknown>;
+  sourceRow: Record<string, unknown> | null;
+  targetRow: Record<string, unknown> | null;
+  changedCells: CellDiff[];
+}
+
+export interface TableDataDiffResult {
+  tableName: string;
+  keyColumns: string[];
+  comparedColumns: string[];
+  requiresKeyConfig: boolean;
+  warning: string | null;
+  isApproximate: boolean;
+  sourceRowsScanned: number;
+  targetRowsScanned: number;
+  sourceOnlyCount: number;
+  modifiedCount: number;
+  targetOnlyCount: number;
+  identicalCount: number;
+  diffs: RowDiffItem[];
+}
+
+export interface DataComparisonResult {
+  sourceSchema: string;
+  targetSchema: string;
+  sampleOnly: boolean;
+  comparedAt: string;
+  tables: TableDataDiffResult[];
+}
+
+export interface DeploymentOperation {
+  id: string;
+  order: number;
+  category: string;
+  objectType: string;
+  objectName: string;
+  sqlStatements: string[];
+  rollbackSql: string[];
+  rollbackNote: string | null;
+  isDestructive: boolean;
+  cannotRunInTx: boolean;
+  reversible: boolean;
+  estimatedAffectedRows: number | null;
+  warnings: string[];
+  enabled: boolean;
+}
+
+export interface DeploymentPlan {
+  id: string;
+  name: string;
+  stage: string;
+  promotedFromPlanId: string | null;
+  source: CompareEndpoint;
+  target: CompareEndpoint;
+  migrationTrackingSchema: string;
+  targetFingerprintAtPlan: string;
+  migrationChecksum: string;
+  sqlChecksum: string;
+  transactionStrategy: string;
+  lockTimeoutMs: number;
+  statementTimeoutMs: number;
+  operations: DeploymentOperation[];
+  createdAt: string;
+}
+
+export interface ValidationCheckItem {
+  id: string;
+  label: string;
+  passed: boolean;
+  severity: "pass" | "warn" | "error";
+  detail: string;
+}
+
+export interface PreDeploymentValidationResult {
+  planId: string;
+  canDeploy: boolean;
+  isStale: boolean;
+  duplicateDetected: boolean;
+  checksumMismatch: boolean;
+  requiresTypedConfirmation: boolean;
+  destructiveCount: number;
+  currentTargetFingerprint: string;
+  checks: ValidationCheckItem[];
+}
+
+export interface OperationExecutionOutcome {
+  operationId: string;
+  objectName: string;
+  status: "succeeded" | "failed" | "skipped";
+  error: string | null;
+}
+
+export interface PostDeploymentVerification {
+  verified: boolean;
+  remainingDiffCount: number;
+  notes: string[];
+}
+
+export interface DeploymentReport {
+  deploymentId: string;
+  planId: string;
+  deploymentName: string;
+  stage: string;
+  sourceSummary: string;
+  targetSummary: string;
+  status: "succeeded" | "partial" | "failed";
+  startedAt: string;
+  finishedAt: string;
+  durationMs: number;
+  executedBy: string;
+  migrationChecksum: string;
+  sqlChecksum: string;
+  backupReference: string | null;
+  succeededCount: number;
+  failedCount: number;
+  skippedCount: number;
+  outcomes: OperationExecutionOutcome[];
+  verification: PostDeploymentVerification;
+  rollbackSqlScript: string;
+  rollbackLimitations: string[];
+}
+
+export interface MigrationHistoryRecord {
+  migrationId: string;
+  deploymentName: string;
+  sourceEnvironment: string;
+  targetEnvironment: string;
+  migrationChecksum: string;
+  sqlChecksum: string;
+  status: string;
+  startedAt: string;
+  finishedAt: string | null;
+  executedBy: string;
+  errorDetails: string | null;
+  backupReference: string | null;
+}
+
+export interface SavedDeploymentPlanRecord {
+  id: string;
+  name: string;
+  stage: string;
+  sourceConnectionId: string;
+  targetConnectionId: string;
+  planJson: string;
+  promotedFromPlanId: string | null;
+  status: string;
+  updatedAt: string;
+}
+
+export interface ErdColumnNode {
+  name: string;
+  dataType: string;
+  isNullable: boolean;
+  isPrimaryKey: boolean;
+  isForeignKey: boolean;
+}
+
+export interface ErdTableNode {
+  schema: string;
+  name: string;
+  rowEstimate: number | null;
+  columns: ErdColumnNode[];
+}
+
+export interface ErdRelationEdge {
+  constraintName: string;
+  fromSchema: string;
+  fromTable: string;
+  fromColumns: string[];
+  toSchema: string;
+  toTable: string;
+  toColumns: string[];
+}
+
+export interface SchemaErdGraph {
+  schema: string;
+  tables: ErdTableNode[];
+  edges: ErdRelationEdge[];
 }

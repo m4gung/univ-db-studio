@@ -108,3 +108,42 @@ pub struct ExtensionInfo {
     pub schema: String,
     pub comment: Option<String>,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ErdColumnNode {
+    pub name: String,
+    pub data_type: String,
+    pub is_nullable: bool,
+    pub is_primary_key: bool,
+    pub is_foreign_key: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ErdTableNode {
+    pub schema: String,
+    pub name: String,
+    pub row_estimate: Option<i64>,
+    pub columns: Vec<ErdColumnNode>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ErdRelationEdge {
+    pub constraint_name: String,
+    pub from_schema: String,
+    pub from_table: String,
+    pub from_columns: Vec<String>,
+    pub to_schema: String,
+    pub to_table: String,
+    pub to_columns: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SchemaErdGraph {
+    pub schema: String,
+    pub tables: Vec<ErdTableNode>,
+    pub edges: Vec<ErdRelationEdge>,
+}

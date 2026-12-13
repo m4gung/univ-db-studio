@@ -1,8 +1,9 @@
 use sqlx::{PgPool, Row};
 
 use super::types::{
-    ColumnInfo, ConstraintInfo, DatabaseInfo, ExtensionInfo, IndexInfo, RelationInfo, RelationKind,
-    RoutineInfo, SchemaInfo, SequenceInfo, TableDetails, TypeInfo,
+    ColumnInfo, ConstraintInfo, DatabaseInfo, ErdColumnNode, ErdRelationEdge, ErdTableNode,
+    ExtensionInfo, IndexInfo, RelationInfo, RelationKind, RoutineInfo, SchemaErdGraph, SchemaInfo,
+    SequenceInfo, TableDetails, TypeInfo,
 };
 use crate::error::AppError;
 
@@ -352,4 +353,131 @@ pub async fn fetch_extensions(pool: &PgPool) -> Result<Vec<ExtensionInfo>, AppEr
             comment: r.get("comment"),
         })
         .collect())
+}
+
+pub async fn fetch_schema_erd(pool: &PgPool, schema: &str) -> Result<SchemaErdGraph, AppError> {
+    let table_rows = sqlx::query(
+        r#"
+        SELECT c.relname AS name,
+               COALESCE(c.reltuples::bigint, 0) AS row_estimate
+        FROM pg_catalog.pg_class c
+        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = $1
+          AND c.relkind IN ('r', 'p')
+        ORDER BY c.relname
+        "#,
+    )
+    .bind(schema)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| AppError::Storage(format!("Failed to load ERD tables: {e}")))?;
+
+    let col_rows = sqlx::query(
+        r#"
+        SELECT c.relname AS table_name,
+               a.attname AS col_name,
+               pg_catalog.format_type(a.atttypid, a.atttypmod) AS data_type,
+               NOT a.attnotnull AS is_nullable,
+               EXISTS (
+                 SELECT 1 FROM pg_catalog.pg_index i
+                 WHERE i.indrelid = c.oid AND i.indisprimary AND a.attnum = ANY(i.indkey)
+               ) AS is_primary_key,
+               EXISTS (
+                 SELECT 1 FROM pg_catalog.pg_constraint con
+                 WHERE con.conrelid = c.oid AND con.contype = 'f' AND a.attnum = ANY(con.conkey)
+               ) AS is_foreign_key
+        FROM pg_catalog.pg_attribute a
+        JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
+        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = $1
+          AND c.relkind IN ('r', 'p')
+          AND a.attnum > 0
+          AND NOT a.attisdropped
+        ORDER BY c.relname, a.attnum
+        "#,
+    )
+    .bind(schema)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| AppError::Storage(format!("Failed to load ERD columns: {e}")))?;
+
+    let edge_rows = sqlx::query(
+        r#"
+        SELECT con.conname AS constraint_name,
+               sn.nspname AS from_schema,
+               sc.relname AS from_table,
+               ARRAY(
+                 SELECT sa.attname
+                 FROM unnest(con.conkey) WITH ORDINALITY AS k(attnum, ord)
+                 JOIN pg_catalog.pg_attribute sa ON sa.attrelid = con.conrelid AND sa.attnum = k.attnum
+                 ORDER BY k.ord
+               ) AS from_columns,
+               tn.nspname AS to_schema,
+               tc.relname AS to_table,
+               ARRAY(
+                 SELECT ta.attname
+                 FROM unnest(con.confkey) WITH ORDINALITY AS k(attnum, ord)
+                 JOIN pg_catalog.pg_attribute ta ON ta.attrelid = con.confrelid AND ta.attnum = k.attnum
+                 ORDER BY k.ord
+               ) AS to_columns
+        FROM pg_catalog.pg_constraint con
+        JOIN pg_catalog.pg_class sc ON sc.oid = con.conrelid
+        JOIN pg_catalog.pg_namespace sn ON sn.oid = sc.relnamespace
+        JOIN pg_catalog.pg_class tc ON tc.oid = con.confrelid
+        JOIN pg_catalog.pg_namespace tn ON tn.oid = tc.relnamespace
+        WHERE sn.nspname = $1
+          AND con.contype = 'f'
+        ORDER BY sc.relname, con.conname
+        "#,
+    )
+    .bind(schema)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| AppError::Storage(format!("Failed to load ERD foreign keys: {e}")))?;
+
+    let mut cols_by_table: std::collections::HashMap<String, Vec<ErdColumnNode>> =
+        std::collections::HashMap::new();
+    for r in col_rows {
+        let tbl: String = r.get("table_name");
+        cols_by_table.entry(tbl).or_default().push(ErdColumnNode {
+            name: r.get("col_name"),
+            data_type: r.get("data_type"),
+            is_nullable: r.get("is_nullable"),
+            is_primary_key: r.get("is_primary_key"),
+            is_foreign_key: r.get("is_foreign_key"),
+        });
+    }
+
+    let tables = table_rows
+        .into_iter()
+        .map(|r| {
+            let name: String = r.get("name");
+            let row_est: i64 = r.get("row_estimate");
+            ErdTableNode {
+                schema: schema.to_string(),
+                columns: cols_by_table.remove(&name).unwrap_or_default(),
+                name,
+                row_estimate: Some(row_est.max(0)),
+            }
+        })
+        .collect();
+
+    let edges = edge_rows
+        .into_iter()
+        .map(|r| ErdRelationEdge {
+            constraint_name: r.get("constraint_name"),
+            from_schema: r.get("from_schema"),
+            from_table: r.get("from_table"),
+            from_columns: r.get("from_columns"),
+            to_schema: r.get("to_schema"),
+            to_table: r.get("to_table"),
+            to_columns: r.get("to_columns"),
+        })
+        .collect();
+
+    Ok(SchemaErdGraph {
+        schema: schema.to_string(),
+        tables,
+        edges,
+    })
 }

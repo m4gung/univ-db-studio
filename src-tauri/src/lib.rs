@@ -1,6 +1,7 @@
 pub mod admin;
 pub mod backup;
 pub mod commands;
+pub mod compare;
 pub mod connection;
 pub mod data;
 pub mod database;
@@ -18,6 +19,8 @@ use tauri::Manager;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
 
 use commands::AppState;
+use compare::data_diff::CompareCancelRegistry;
+use compare::CompareRepository;
 use connection::ConnectionManager;
 use database::postgres::PostgresAdapter;
 use database::registry::DriverRegistry;
@@ -60,6 +63,10 @@ pub fn run() {
                 &data_dir.join("metadata.db"),
             ))
             .expect("initialize SQLite saved scripts repository");
+            let compare_repo = tauri::async_runtime::block_on(CompareRepository::connect(
+                &data_dir.join("metadata.db"),
+            ))
+            .expect("initialize SQLite compare repository");
 
             let mut registry = DriverRegistry::new();
             registry.register(Arc::new(PostgresAdapter));
@@ -70,6 +77,8 @@ pub fn run() {
                 profiles,
                 history,
                 scripts,
+                compare_repo,
+                compare_cancel: CompareCancelRegistry::default(),
                 connections: ConnectionManager::new(data_dir),
                 query_engine: QueryEngine::new(),
                 metadata_cache: MetadataCache::default(),
@@ -127,6 +136,23 @@ pub fn run() {
             commands::rename_sql_script,
             commands::delete_sql_script,
             commands::switch_database,
+            commands::compare_schemas_cmd,
+            commands::compare_data_cmd,
+            commands::cancel_data_compare_cmd,
+            commands::generate_data_sync_sql_cmd,
+            commands::build_deployment_plan_cmd,
+            commands::validate_deployment_plan_cmd,
+            commands::execute_deployment_plan_cmd,
+            commands::list_migration_history_cmd,
+            commands::list_compare_profiles_cmd,
+            commands::save_compare_profile_cmd,
+            commands::delete_compare_profile_cmd,
+            commands::list_deployment_plans_cmd,
+            commands::save_deployment_plan_cmd,
+            commands::delete_deployment_plan_cmd,
+            commands::export_deployment_report_cmd,
+            commands::export_deployment_package_cmd,
+            commands::get_schema_erd,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Universal DB Studio");

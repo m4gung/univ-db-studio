@@ -5,6 +5,20 @@ use uuid::Uuid;
 
 use crate::admin::{self, AdminSnapshot};
 use crate::backup::{self, BackupProcessResult, BackupRequest, PgToolInfo, RestoreRequest};
+use crate::compare::data_diff::{
+    self, CompareCancelRegistry, DataCompareRequest, DataComparisonResult, DataSyncMode,
+    TableDataDiffResult,
+};
+use crate::compare::deploy::{
+    self, DeploymentOperation, DeploymentPlan, DeploymentReport, ExecuteDeploymentRequest,
+    MigrationHistoryRecord, PreDeploymentValidationResult,
+};
+use crate::compare::introspect;
+use crate::compare::schema_diff::{self, SchemaComparisonResult, SchemaDiffItem};
+use crate::compare::{
+    detect_environment_tier, CompareEndpoint, CompareProfile, CompareRepository,
+    SavedDeploymentPlanRecord,
+};
 use crate::connection::{ConnectionManager, ConnectionRuntimeStatus};
 use crate::data::{
     self, BrowseTableParams, CommitChangesResult, TableBrowseResult, TableRowChange,
@@ -16,8 +30,8 @@ use crate::export::{self, ExportOptions, ExportResult, ImportPreview, ImportResu
 use crate::metadata::cache::MetadataCache;
 use crate::metadata::postgres as pg_meta;
 use crate::metadata::types::{
-    DatabaseInfo, ExtensionInfo, RelationInfo, RoutineInfo, SchemaInfo, SequenceInfo, TableDetails,
-    TypeInfo,
+    DatabaseInfo, ExtensionInfo, RelationInfo, RoutineInfo, SchemaErdGraph, SchemaInfo,
+    SequenceInfo, TableDetails, TypeInfo,
 };
 use crate::query::{QueryColumn, QueryEngine, QueryExecutionRequest, QueryExecutionResult};
 use crate::schema::{self, AlterTableOp, TableDesignSpec};
@@ -34,6 +48,8 @@ pub struct AppState {
     pub profiles: ProfileRepository,
     pub history: QueryHistoryRepository,
     pub scripts: SavedScriptsRepository,
+    pub compare_repo: CompareRepository,
+    pub compare_cancel: CompareCancelRegistry,
     pub connections: ConnectionManager,
     pub query_engine: QueryEngine,
     pub metadata_cache: MetadataCache,
@@ -868,4 +884,409 @@ pub async fn switch_database(
         .invalidate_connection(&connection_id)
         .await;
     Ok(status)
+}
+
+async fn resolve_endpoint(
+    state: &AppState,
+    connection_id: &str,
+    schema: &str,
+) -> Result<CompareEndpoint, AppError> {
+    let profile = state
+        .profiles
+        .get(connection_id)
+        .await?
+        .ok_or_else(|| AppError::NotFound(format!("Connection {connection_id} not found")))?;
+    let statuses = state.connections.list_statuses().await;
+    let runtime = statuses
+        .into_iter()
+        .find(|s| s.connection_id == connection_id);
+    let active_db = runtime
+        .as_ref()
+        .map(|s| s.active_database.clone())
+        .unwrap_or_else(|| profile.database.clone());
+    let server_version = runtime.and_then(|s| s.server_version);
+    let environment = detect_environment_tier(
+        &profile.name,
+        &profile.host,
+        &profile.tags,
+        profile.read_only,
+    );
+
+    Ok(CompareEndpoint {
+        connection_id: profile.id,
+        connection_name: profile.name,
+        database: active_db,
+        schema: schema.to_string(),
+        environment,
+        server_version,
+        host: profile.host,
+        port: profile.port,
+        read_only: profile.read_only,
+    })
+}
+
+#[tauri::command]
+pub async fn compare_schemas_cmd(
+    state: State<'_, AppState>,
+    source_connection_id: String,
+    source_schema: String,
+    target_connection_id: String,
+    target_schema: String,
+) -> Result<(CompareEndpoint, CompareEndpoint, SchemaComparisonResult), AppError> {
+    let source_pool = state.connections.get_pool(&source_connection_id).await?;
+    let target_pool = state.connections.get_pool(&target_connection_id).await?;
+    let src_endpoint = resolve_endpoint(&state, &source_connection_id, &source_schema).await?;
+    let tgt_endpoint = resolve_endpoint(&state, &target_connection_id, &target_schema).await?;
+
+    let src_snap = introspect::introspect_schema(&source_pool, &source_schema).await?;
+    let tgt_snap = introspect::introspect_schema(&target_pool, &target_schema).await?;
+    let result = schema_diff::compare_schemas(&src_snap, &tgt_snap);
+
+    Ok((src_endpoint, tgt_endpoint, result))
+}
+
+#[tauri::command]
+pub async fn compare_data_cmd(
+    state: State<'_, AppState>,
+    request: DataCompareRequest,
+) -> Result<DataComparisonResult, AppError> {
+    let source_pool = state
+        .connections
+        .get_pool(&request.source_connection_id)
+        .await?;
+    let target_pool = state
+        .connections
+        .get_pool(&request.target_connection_id)
+        .await?;
+    let job_id = request
+        .job_id
+        .clone()
+        .unwrap_or_else(|| Uuid::new_v4().to_string());
+    let flag = state.compare_cancel.register(&job_id).await;
+    let res =
+        data_diff::compare_table_data(&source_pool, &target_pool, &request, Some(&flag)).await;
+    state.compare_cancel.finish(&job_id).await;
+    res
+}
+
+#[tauri::command]
+pub async fn cancel_data_compare_cmd(
+    state: State<'_, AppState>,
+    job_id: String,
+) -> Result<bool, AppError> {
+    Ok(state.compare_cancel.cancel(&job_id).await)
+}
+
+#[tauri::command]
+pub fn generate_data_sync_sql_cmd(
+    target_schema: String,
+    table_result: TableDataDiffResult,
+    mode: DataSyncMode,
+    selected_diff_ids: Vec<String>,
+    allow_delete: bool,
+) -> Vec<String> {
+    data_diff::generate_data_sync_sql(
+        &target_schema,
+        &table_result,
+        mode,
+        &selected_diff_ids,
+        allow_delete,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+pub async fn build_deployment_plan_cmd(
+    state: State<'_, AppState>,
+    name: String,
+    stage: String,
+    promoted_from_plan_id: Option<String>,
+    source_connection_id: String,
+    source_schema: String,
+    target_connection_id: String,
+    target_schema: String,
+    migration_tracking_schema: String,
+    target_fingerprint_at_plan: String,
+    selected_schema_items: Vec<SchemaDiffItem>,
+    data_operations: Vec<DeploymentOperation>,
+) -> Result<DeploymentPlan, AppError> {
+    let source = resolve_endpoint(&state, &source_connection_id, &source_schema).await?;
+    let target = resolve_endpoint(&state, &target_connection_id, &target_schema).await?;
+
+    let mut operations = Vec::new();
+    let mut order = 1usize;
+    for item in selected_schema_items {
+        if item.migration_sql.is_empty() {
+            continue;
+        }
+        operations.push(DeploymentOperation {
+            id: item.id,
+            order,
+            category: "schema".to_string(),
+            object_type: item.object_type,
+            object_name: item.object_name,
+            sql_statements: item.migration_sql,
+            rollback_sql: item.rollback_sql,
+            rollback_note: item.rollback_note,
+            is_destructive: item.is_destructive,
+            cannot_run_in_tx: item.cannot_run_in_tx,
+            reversible: item.reversible,
+            estimated_affected_rows: None,
+            warnings: item.warnings,
+            enabled: true,
+        });
+        order += 1;
+    }
+
+    for mut dop in data_operations {
+        dop.order = order;
+        operations.push(dop);
+        order += 1;
+    }
+
+    let mut plan = DeploymentPlan {
+        id: Uuid::new_v4().to_string(),
+        name: if name.trim().is_empty() {
+            format!("Migration {} -> {}", source.database, target.database)
+        } else {
+            name.trim().to_string()
+        },
+        stage,
+        promoted_from_plan_id,
+        source,
+        target,
+        migration_tracking_schema: if migration_tracking_schema.trim().is_empty() {
+            "public".to_string()
+        } else {
+            migration_tracking_schema
+        },
+        target_fingerprint_at_plan,
+        migration_checksum: String::new(),
+        sql_checksum: String::new(),
+        transaction_strategy: "single_transaction".to_string(),
+        lock_timeout_ms: 5000,
+        statement_timeout_ms: 30000,
+        operations,
+        created_at: chrono::Utc::now().to_rfc3339(),
+    };
+    deploy::recompute_plan_checksums(&mut plan);
+    Ok(plan)
+}
+
+#[tauri::command]
+pub async fn validate_deployment_plan_cmd(
+    state: State<'_, AppState>,
+    mut plan: DeploymentPlan,
+) -> Result<PreDeploymentValidationResult, AppError> {
+    deploy::recompute_plan_checksums(&mut plan);
+    let source_pool = state
+        .connections
+        .get_pool(&plan.source.connection_id)
+        .await?;
+    let target_pool = state
+        .connections
+        .get_pool(&plan.target.connection_id)
+        .await?;
+    deploy::validate_deployment_plan(&source_pool, &target_pool, &plan).await
+}
+
+#[tauri::command]
+pub async fn execute_deployment_plan_cmd(
+    state: State<'_, AppState>,
+    mut request: ExecuteDeploymentRequest,
+) -> Result<DeploymentReport, AppError> {
+    deploy::recompute_plan_checksums(&mut request.plan);
+    let source_pool = state
+        .connections
+        .get_pool(&request.plan.source.connection_id)
+        .await?;
+    let target_pool = state
+        .connections
+        .get_pool(&request.plan.target.connection_id)
+        .await?;
+    deploy::execute_deployment_plan(&source_pool, &target_pool, &request).await
+}
+
+#[tauri::command]
+pub async fn list_migration_history_cmd(
+    state: State<'_, AppState>,
+    connection_id: String,
+    tracking_schema: String,
+) -> Result<Vec<MigrationHistoryRecord>, AppError> {
+    let pool = state.connections.get_pool(&connection_id).await?;
+    deploy::list_migration_history(&pool, &tracking_schema).await
+}
+
+#[tauri::command]
+pub async fn list_compare_profiles_cmd(
+    state: State<'_, AppState>,
+) -> Result<Vec<CompareProfile>, AppError> {
+    state.compare_repo.list_profiles().await
+}
+
+#[tauri::command]
+pub async fn save_compare_profile_cmd(
+    state: State<'_, AppState>,
+    profile: CompareProfile,
+) -> Result<CompareProfile, AppError> {
+    state.compare_repo.save_profile(&profile).await
+}
+
+#[tauri::command]
+pub async fn delete_compare_profile_cmd(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<(), AppError> {
+    state.compare_repo.delete_profile(&id).await
+}
+
+#[tauri::command]
+pub async fn list_deployment_plans_cmd(
+    state: State<'_, AppState>,
+) -> Result<Vec<SavedDeploymentPlanRecord>, AppError> {
+    state.compare_repo.list_plans().await
+}
+
+#[tauri::command]
+pub async fn save_deployment_plan_cmd(
+    state: State<'_, AppState>,
+    record: SavedDeploymentPlanRecord,
+) -> Result<SavedDeploymentPlanRecord, AppError> {
+    state.compare_repo.save_plan(&record).await
+}
+
+#[tauri::command]
+pub async fn delete_deployment_plan_cmd(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<(), AppError> {
+    state.compare_repo.delete_plan(&id).await
+}
+
+#[tauri::command]
+pub async fn export_deployment_report_cmd(
+    output_path: String,
+    format: String,
+    report: DeploymentReport,
+) -> Result<(), AppError> {
+    let content = match format.as_str() {
+        "html" => deploy::render_report_html(&report),
+        "json" => serde_json::to_string_pretty(&report)
+            .map_err(|e| AppError::Internal(format!("Serialize report failed: {e}")))?,
+        "sql" => format!(
+            "-- Deployment Report: {} ({})\n-- Status: {}\n-- Rollback SQL:\n{}\n",
+            report.deployment_name, report.deployment_id, report.status, report.rollback_sql_script
+        ),
+        _ => {
+            return Err(AppError::Validation(format!(
+                "Unsupported report format: {format}"
+            )))
+        }
+    };
+    tokio::fs::write(&output_path, content)
+        .await
+        .map_err(|e| AppError::Storage(format!("Failed to write report: {e}")))?;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn get_schema_erd(
+    state: State<'_, AppState>,
+    connection_id: String,
+    schema: String,
+) -> Result<SchemaErdGraph, AppError> {
+    let pool = state.connections.get_pool(&connection_id).await?;
+    pg_meta::fetch_schema_erd(&pool, &schema).await
+}
+
+#[tauri::command]
+pub async fn export_deployment_package_cmd(
+    output_dir: String,
+    plan: DeploymentPlan,
+    validation: Option<PreDeploymentValidationResult>,
+) -> Result<Vec<String>, AppError> {
+    let dir = std::path::PathBuf::from(&output_dir);
+    tokio::fs::create_dir_all(&dir)
+        .await
+        .map_err(|e| AppError::Storage(format!("Failed to create package directory: {e}")))?;
+
+    let migration_sql: String = plan
+        .operations
+        .iter()
+        .filter(|o| o.enabled)
+        .flat_map(|o| {
+            let mut block = vec![format!(
+                "-- [{}] {} ({})",
+                o.order, o.object_name, o.object_type
+            )];
+            block.extend(o.sql_statements.clone());
+            block
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let rollback_sql: String = plan
+        .operations
+        .iter()
+        .rev()
+        .filter(|o| o.enabled && !o.rollback_sql.is_empty())
+        .flat_map(|o| o.rollback_sql.clone())
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    // Sanitized manifest without credentials
+    let manifest = serde_json::json!({
+        "planId": plan.id,
+        "name": plan.name,
+        "stage": plan.stage,
+        "promotedFromPlanId": plan.promoted_from_plan_id,
+        "sourceDatabase": plan.source.database,
+        "sourceSchema": plan.source.schema,
+        "sourceEnvironment": plan.source.environment,
+        "targetDatabase": plan.target.database,
+        "targetSchema": plan.target.schema,
+        "targetEnvironment": plan.target.environment,
+        "migrationChecksum": plan.migration_checksum,
+        "sqlChecksum": plan.sql_checksum,
+        "transactionStrategy": plan.transaction_strategy,
+        "createdAt": plan.created_at,
+        "operationCount": plan.operations.iter().filter(|o| o.enabled).count(),
+    });
+
+    let instructions = format!(
+        "# Deployment Package: {}\n\nStage: {}\nSource: {}.{}\nTarget: {}.{} ({})\nMigration Checksum: {}\n\n## Execution\n1. Take a pg_dump backup of target database '{}' before applying.\n2. Review 01_migration.sql.\n3. Apply in a maintenance window or via Universal DB Studio.\n",
+        plan.name,
+        plan.stage,
+        plan.source.database,
+        plan.source.schema,
+        plan.target.database,
+        plan.target.schema,
+        plan.target.environment.as_str(),
+        plan.migration_checksum,
+        plan.target.database
+    );
+
+    let files = vec![
+        ("01_migration.sql", migration_sql),
+        ("02_rollback.sql", rollback_sql),
+        (
+            "manifest.json",
+            serde_json::to_string_pretty(&manifest).unwrap_or_default(),
+        ),
+        (
+            "validation.json",
+            serde_json::to_string_pretty(&validation).unwrap_or_else(|_| "null".to_string()),
+        ),
+        ("README.md", instructions),
+    ];
+
+    let mut written = Vec::new();
+    for (fname, body) in files {
+        let path = dir.join(fname);
+        tokio::fs::write(&path, body)
+            .await
+            .map_err(|e| AppError::Storage(format!("Failed to write {fname}: {e}")))?;
+        written.push(path.to_string_lossy().to_string());
+    }
+    Ok(written)
 }

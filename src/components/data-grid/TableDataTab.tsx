@@ -7,12 +7,15 @@ import {
   ChevronRight,
   CopyPlus,
   Download,
+  FileCode2,
+  Filter,
   Loader2,
   Plus,
   RefreshCw,
   RotateCcw,
   Trash2,
   Upload,
+  X,
 } from "lucide-react";
 import { Button } from "@/components/common/Button";
 import { ContextMenu, type ContextMenuItem } from "@/components/common/ContextMenu";
@@ -20,7 +23,7 @@ import { ExportDialog } from "@/components/dialogs/ExportDialog";
 import { ImportDialog } from "@/components/dialogs/ImportDialog";
 import { studioApi } from "@/services/tauri";
 import { useStudioStore } from "@/stores/useStudioStore";
-import type { TableBrowseResult, TableRowChange } from "@/types/studio";
+import type { TableBrowseResult, TableFilterCondition, TableRowChange } from "@/types/studio";
 import { cn } from "@/utils/cn";
 import { buildRowInsertSql } from "@/utils/sqlGenerators";
 
@@ -30,8 +33,64 @@ interface TableDataTabProps {
   tableName: string;
 }
 
+function buildFilterSelectSql(
+  schema: string,
+  tableName: string,
+  filters: TableFilterCondition[],
+  logic: "and" | "or",
+  sortColumn: string | null,
+  sortAsc: boolean,
+  limit: number,
+): string {
+  const q = (ident: string) => `"${ident.replace(/"/g, '""')}"`;
+  const esc = (val: string) => val.replace(/'/g, "''");
+  const active = filters.filter((f) => f.column);
+
+  const clauses = active.map((f) => {
+    const col = q(f.column);
+    const val = f.value ?? "";
+    switch (f.operator) {
+      case "is_null":
+        return `${col} IS NULL`;
+      case "is_not_null":
+        return `${col} IS NOT NULL`;
+      case "equals":
+        return `${col}::text = '${esc(val)}'`;
+      case "not_equals":
+        return `${col}::text <> '${esc(val)}'`;
+      case "not_contains":
+        return `COALESCE(${col}::text, '') NOT ILIKE '%${esc(val)}%'`;
+      case "starts_with":
+        return `${col}::text ILIKE '${esc(val)}%'`;
+      case "ends_with":
+        return `${col}::text ILIKE '%${esc(val)}'`;
+      case "gt":
+        return `${col} > '${esc(val)}'`;
+      case "gte":
+        return `${col} >= '${esc(val)}'`;
+      case "lt":
+        return `${col} < '${esc(val)}'`;
+      case "lte":
+        return `${col} <= '${esc(val)}'`;
+      case "in": {
+        const items = val
+          .split(",")
+          .map((s) => `'${esc(s.trim())}'`)
+          .filter((s) => s !== "''");
+        return items.length > 0 ? `${col}::text IN (${items.join(", ")})` : "FALSE";
+      }
+      default:
+        return `${col}::text ILIKE '%${esc(val)}%'`;
+    }
+  });
+
+  const where = clauses.length > 0 ? `\nWHERE ${clauses.join(logic === "or" ? "\n  OR " : "\n  AND ")}` : "";
+  const order = sortColumn ? `\nORDER BY ${q(sortColumn)} ${sortAsc ? "ASC" : "DESC"}` : "";
+  return `SELECT *\nFROM ${q(schema)}.${q(tableName)}${where}${order}\nLIMIT ${limit};`;
+}
+
 export function TableDataTab({ connectionId, schema, tableName }: TableDataTabProps) {
-  const { settings, addLog } = useStudioStore();
+  const { settings, openSqlTab, addLog } = useStudioStore();
   const [data, setData] = React.useState<TableBrowseResult | null>(null);
   const [loading, setLoading] = React.useState(false);
   const [committing, setCommitting] = React.useState(false);
@@ -46,9 +105,11 @@ export function TableDataTab({ connectionId, schema, tableName }: TableDataTabPr
   }, [settings.defaultPageSize]);
   const [sortColumn, setSortColumn] = React.useState<string | null>(null);
   const [sortAsc, setSortAsc] = React.useState(true);
-  const [filterColumn, setFilterColumn] = React.useState("");
-  const [filterOp, setFilterOp] = React.useState("contains");
-  const [filterValue, setFilterValue] = React.useState("");
+  const [filterOpen, setFilterOpen] = React.useState(false);
+  const [filterLogic, setFilterLogic] = React.useState<"and" | "or">("and");
+  const [draftFilters, setDraftFilters] = React.useState<TableFilterCondition[]>([]);
+  const [appliedFilters, setAppliedFilters] = React.useState<TableFilterCondition[]>([]);
+  const [appliedLogic, setAppliedLogic] = React.useState<"and" | "or">("and");
 
   // Pending edits keyed by row index in current page
   const [editedCells, setEditedCells] = React.useState<
@@ -83,9 +144,8 @@ export function TableDataTab({ connectionId, schema, tableName }: TableDataTabPr
         pageSize,
         sortColumn,
         sortAsc,
-        filterColumn: filterColumn || null,
-        filterOperator: filterOp,
-        filterValue: filterValue || null,
+        filters: appliedFilters,
+        filterLogic: appliedLogic,
       });
       setData(res);
       setEditedCells({});
@@ -107,9 +167,8 @@ export function TableDataTab({ connectionId, schema, tableName }: TableDataTabPr
     pageSize,
     sortColumn,
     sortAsc,
-    filterColumn,
-    filterOp,
-    filterValue,
+    appliedFilters,
+    appliedLogic,
     addLog,
   ]);
 
@@ -349,55 +408,187 @@ export function TableDataTab({ connectionId, schema, tableName }: TableDataTabPr
           )}
         </div>
 
-        {/* Filter bar */}
+        {/* Multi-Filter & SQL Export Controls */}
         <div className="flex items-center gap-1.5">
-          <select
-            aria-label="Filter column"
-            value={filterColumn}
-            onChange={(e) => {
-              setFilterColumn(e.target.value);
-              setPage(1);
+          <Button
+            size="sm"
+            variant={appliedFilters.length > 0 ? "secondary" : "outline"}
+            onClick={() => {
+              if (!filterOpen && draftFilters.length === 0 && data?.columns.length) {
+                setDraftFilters([
+                  { column: data.columns[0].name, operator: "contains", value: "" },
+                ]);
+              }
+              setFilterOpen((v) => !v);
             }}
-            className="h-7 rounded border bg-background px-2 text-xs"
           >
-            <option value="">All columns</option>
-            {data?.columns.map((c) => (
-              <option key={c.name} value={c.name}>
-                {c.name}
-              </option>
-            ))}
-          </select>
+            <Filter className="h-3.5 w-3.5" />
+            <span>
+              Filters{appliedFilters.length > 0 ? ` (${appliedFilters.length})` : ""}
+            </span>
+          </Button>
+          <Button
+            size="sm"
+            variant="outline"
+            onClick={() => {
+              const active = draftFilters.some((f) => f.column) ? draftFilters : appliedFilters;
+              const sql = buildFilterSelectSql(
+                schema,
+                tableName,
+                active,
+                filterLogic,
+                sortColumn,
+                sortAsc,
+                pageSize,
+              );
+              openSqlTab(`Filter: ${tableName}`, sql, undefined, connectionId);
+              addLog("info", `Converted table filter on ${schema}.${tableName} to SQL script.`);
+            }}
+            title="Convert current multi-filter to SQL script"
+          >
+            <FileCode2 className="h-3.5 w-3.5" />
+            <span>Convert to SQL</span>
+          </Button>
+        </div>
+      </div>
 
-          {filterColumn && (
-            <>
+      {filterOpen && (
+        <div className="shrink-0 space-y-2 border-b bg-panel/40 px-3 py-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <span className="font-medium">Match:</span>
               <select
-                aria-label="Filter operator"
-                value={filterOp}
-                onChange={(e) => setFilterOp(e.target.value)}
+                aria-label="Filter combination logic"
+                value={filterLogic}
+                onChange={(e) => setFilterLogic(e.target.value as "and" | "or")}
+                className="h-6 rounded border bg-background px-1.5 text-xs"
+              >
+                <option value="and">ALL conditions (AND)</option>
+                <option value="or">ANY condition (OR)</option>
+              </select>
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() => {
+                  const defaultCol = data?.columns[0]?.name ?? "";
+                  setDraftFilters((prev) => [
+                    ...prev,
+                    { column: defaultCol, operator: "contains", value: "" },
+                  ]);
+                }}
+              >
+                <Plus className="h-3 w-3" />
+                <span>Add Condition</span>
+              </Button>
+            </div>
+            <div className="flex items-center gap-1.5">
+              <Button
+                size="sm"
+                onClick={() => {
+                  setAppliedFilters(draftFilters.filter((f) => f.column));
+                  setAppliedLogic(filterLogic);
+                  setPage(1);
+                }}
+              >
+                Apply Filters
+              </Button>
+              <Button
+                size="sm"
+                variant="ghost"
+                onClick={() => {
+                  setDraftFilters([]);
+                  setAppliedFilters([]);
+                  setPage(1);
+                }}
+              >
+                Clear
+              </Button>
+            </div>
+          </div>
+
+          {draftFilters.map((cond, idx) => (
+            <div key={idx} className="flex flex-wrap items-center gap-1.5">
+              <span className="w-8 text-[11px] font-mono text-muted-foreground">
+                {idx === 0 ? "WHERE" : filterLogic.toUpperCase()}
+              </span>
+              <select
+                aria-label={`Filter column ${idx + 1}`}
+                value={cond.column}
+                onChange={(e) =>
+                  setDraftFilters((prev) =>
+                    prev.map((item, i) => (i === idx ? { ...item, column: e.target.value } : item)),
+                  )
+                }
+                className="h-7 rounded border bg-background px-2 text-xs"
+              >
+                {data?.columns.map((c) => (
+                  <option key={c.name} value={c.name}>
+                    {c.name}
+                  </option>
+                ))}
+              </select>
+              <select
+                aria-label={`Filter operator ${idx + 1}`}
+                value={cond.operator}
+                onChange={(e) =>
+                  setDraftFilters((prev) =>
+                    prev.map((item, i) =>
+                      i === idx ? { ...item, operator: e.target.value } : item,
+                    ),
+                  )
+                }
                 className="h-7 rounded border bg-background px-2 text-xs"
               >
                 <option value="contains">contains</option>
+                <option value="not_contains">not contains</option>
                 <option value="equals">=</option>
                 <option value="not_equals">!=</option>
+                <option value="starts_with">starts with</option>
+                <option value="ends_with">ends with</option>
+                <option value="gt">&gt;</option>
+                <option value="gte">&gt;=</option>
+                <option value="lt">&lt;</option>
+                <option value="lte">&lt;=</option>
+                <option value="in">IN (comma-separated)</option>
                 <option value="is_null">IS NULL</option>
                 <option value="is_not_null">IS NOT NULL</option>
               </select>
-              {filterOp !== "is_null" && filterOp !== "is_not_null" && (
+              {cond.operator !== "is_null" && cond.operator !== "is_not_null" && (
                 <input
                   type="text"
-                  value={filterValue}
-                  onChange={(e) => {
-                    setFilterValue(e.target.value);
-                    setPage(1);
+                  value={cond.value ?? ""}
+                  onChange={(e) =>
+                    setDraftFilters((prev) =>
+                      prev.map((item, i) =>
+                        i === idx ? { ...item, value: e.target.value } : item,
+                      ),
+                    )
+                  }
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      setAppliedFilters(draftFilters.filter((f) => f.column));
+                      setAppliedLogic(filterLogic);
+                      setPage(1);
+                    }
                   }}
-                  placeholder="Filter value..."
-                  className="h-7 w-36 rounded border bg-background px-2 text-xs"
+                  placeholder="Value..."
+                  className="h-7 w-44 rounded border bg-background px-2 text-xs"
                 />
               )}
-            </>
-          )}
+              <button
+                type="button"
+                aria-label={`Remove filter ${idx + 1}`}
+                onClick={() =>
+                  setDraftFilters((prev) => prev.filter((_, i) => i !== idx))
+                }
+                className="rounded p-1 text-muted-foreground hover:bg-accent hover:text-foreground"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          ))}
         </div>
-      </div>
+      )}
 
       {!hasPk && data && (
         <div className="border-b border-status-warning/40 bg-status-warning/10 px-3 py-1.5 text-[11px] text-foreground">
